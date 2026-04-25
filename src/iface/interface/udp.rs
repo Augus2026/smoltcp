@@ -25,14 +25,32 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "socket-udp")]
+        let mut matched_socket = None;
+
+        #[cfg(feature = "socket-udp")]
         for udp_socket in sockets
             .items_mut()
             .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
         {
-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
+            if !udp_socket.accepts(self, &ip_repr, &udp_repr) {
+                continue;
+            }
+
+            let (is_open, wildcard_listener) = udp_socket.bind_mode();
+            if is_open && !wildcard_listener {
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
             }
+
+            if matched_socket.is_none() {
+                matched_socket = Some(udp_socket);
+            }
+        }
+
+        #[cfg(feature = "socket-udp")]
+        if let Some(udp_socket) = matched_socket {
+            udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+            return None;
         }
 
         #[cfg(feature = "socket-dns")]

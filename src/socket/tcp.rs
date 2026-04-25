@@ -443,6 +443,13 @@ impl Display for Tuple {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum ListenMode {
+    Exact,
+    WildcardPort,
+}
+
 /// A congestion control algorithm.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -480,6 +487,8 @@ pub struct Socket<'a> {
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
+    listen_mode: ListenMode,
+    passive_open: bool,
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
@@ -583,6 +592,8 @@ impl<'a> Socket<'a> {
             keep_alive: None,
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
+            listen_mode: ListenMode::Exact,
+            passive_open: false,
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -867,6 +878,10 @@ impl<'a> Socket<'a> {
         self.listen_endpoint
     }
 
+    pub(crate) fn listen_mode(&self) -> (bool, bool) {
+        (self.tuple.is_some(), matches!(self.listen_mode, ListenMode::WildcardPort))
+    }
+
     /// Return the local endpoint, or None if not connected.
     #[inline]
     pub fn local_endpoint(&self) -> Option<IpEndpoint> {
@@ -897,6 +912,8 @@ impl<'a> Socket<'a> {
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
+        self.listen_mode = ListenMode::Exact;
+        self.passive_open = false;
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
@@ -950,6 +967,38 @@ impl<'a> Socket<'a> {
 
         self.reset();
         self.listen_endpoint = local_endpoint;
+        self.listen_mode = ListenMode::Exact;
+        self.passive_open = true;
+        self.tuple = None;
+        self.set_state(State::Listen);
+        Ok(())
+    }
+
+    /// Start listening on any destination port for the given local IP address.
+    pub fn listen_any<T>(&mut self, local_addr: T) -> Result<(), ListenError>
+    where
+        T: Into<Option<IpAddress>>,
+    {
+        let local_endpoint = IpListenEndpoint {
+            addr: local_addr.into(),
+            port: 0,
+        };
+
+        if self.is_open() {
+            if matches!(self.state, State::Listen)
+                && self.listen_endpoint == local_endpoint
+                && self.listen_mode == ListenMode::WildcardPort
+            {
+                return Ok(());
+            } else {
+                return Err(ListenError::InvalidState);
+            }
+        }
+
+        self.reset();
+        self.listen_endpoint = local_endpoint;
+        self.listen_mode = ListenMode::WildcardPort;
+        self.passive_open = true;
         self.tuple = None;
         self.set_state(State::Listen);
         Ok(())
@@ -1038,6 +1087,7 @@ impl<'a> Socket<'a> {
         }
 
         self.reset();
+        self.passive_open = false;
         self.tuple = Some(Tuple {
             local: local_endpoint,
             remote: remote_endpoint,
@@ -1550,7 +1600,11 @@ impl<'a> Socket<'a> {
                 Some(addr) => ip_repr.dst_addr() == addr,
                 None => true,
             };
-            addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
+            let port_ok = match self.listen_mode {
+                ListenMode::Exact => repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port,
+                ListenMode::WildcardPort => repr.dst_port != 0,
+            };
+            addr_ok && port_ok
         }
     }
 
@@ -1823,7 +1877,7 @@ impl<'a> Socket<'a> {
             // Here we need to additionally check `listen_endpoint`, because we want to make sure
             // that SYN-RECEIVED was actually converted from the LISTEN state (another possible
             // reason is TCP simultaneous open).
-            (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
+            (State::SynReceived, TcpControl::Rst) if self.passive_open => {
                 tcp_trace!("received RST");
                 self.tuple = None;
                 self.set_state(State::Listen);
@@ -3289,6 +3343,15 @@ mod test {
     }
 
     #[test]
+    fn test_listen_any_validation() {
+        let mut s = socket();
+        assert_eq!(s.listen_any(None), Ok(()));
+        assert_eq!(s.listen_any(None), Ok(()));
+        s.set_state(State::SynReceived);
+        assert_eq!(s.listen_any(None), Err(ListenError::InvalidState));
+    }
+
+    #[test]
     fn test_listen_twice() {
         let mut s = socket();
         assert_eq!(s.listen(80), Ok(()));
@@ -3311,6 +3374,29 @@ mod test {
             }
         );
         sanity!(s, socket_syn_received());
+    }
+
+    #[test]
+    fn test_listen_any_syn_uses_destination_port() {
+        let mut s = socket();
+        s.listen_any(None).unwrap();
+
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                dst_port: LOCAL_PORT + 1,
+                ..SEND_TEMPL
+            }
+        );
+
+        assert_eq!(s.state, State::SynReceived);
+        assert_eq!(
+            s.local_endpoint(),
+            Some(IpEndpoint::new(LOCAL_ADDR.into(), LOCAL_PORT + 1))
+        );
     }
 
     #[test]
@@ -3514,6 +3600,7 @@ mod test {
     fn test_syn_received_rst() {
         let mut s = socket_syn_received();
         s.listen_endpoint = LISTEN_END;
+        s.passive_open = true;
         recv!(
             s,
             [TcpRepr {
@@ -3536,6 +3623,37 @@ mod test {
         assert_eq!(s.state, State::Listen);
         assert_eq!(s.listen_endpoint, LISTEN_END);
         assert_eq!(s.tuple, None);
+    }
+
+    #[test]
+    fn test_syn_received_rst_with_listen_any_returns_to_listen() {
+        let mut s = socket_syn_received();
+        s.listen_mode = ListenMode::WildcardPort;
+        s.passive_open = true;
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                ..RECV_TEMPL
+            }]
+        );
+
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+
+        assert_eq!(s.state, State::Listen);
+        assert_eq!(s.tuple, None);
+        assert_eq!(s.listen_mode, ListenMode::WildcardPort);
     }
 
     #[test]

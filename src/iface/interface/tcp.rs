@@ -19,16 +19,32 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        let mut matched_socket = None;
         for tcp_socket in sockets
             .items_mut()
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
         {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+            if !tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+                continue;
+            }
+
+            let (has_tuple, wildcard_listener) = tcp_socket.listen_mode();
+            if has_tuple || !wildcard_listener {
                 return tcp_socket
                     .process(self, &ip_repr, &tcp_repr)
                     .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
+
+            if matched_socket.is_none() {
+                matched_socket = Some(tcp_socket);
+            }
         }
+
+        if let Some(tcp_socket) = matched_socket {
+            return tcp_socket
+                .process(self, &ip_repr, &tcp_repr)
+                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        }        
 
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()

@@ -23,6 +23,7 @@ pub struct UdpMetadata {
     /// determined using the algorithms of RFC 6724 (candidate source address selection) or some
     /// heuristic (for IPv4).
     pub local_address: Option<IpAddress>,
+    pub local_port: Option<u16>,
     pub meta: PacketMeta,
 }
 
@@ -31,9 +32,17 @@ impl<T: Into<IpEndpoint>> From<T> for UdpMetadata {
         Self {
             endpoint: value.into(),
             local_address: None,
+            local_port: None,
             meta: PacketMeta::default(),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum BindMode {
+    Exact,
+    WildcardPort,
 }
 
 impl core::fmt::Display for UdpMetadata {
@@ -119,6 +128,8 @@ impl std::error::Error for RecvError {}
 #[derive(Debug)]
 pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
+    bind_mode: BindMode,
+    open: bool,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -134,6 +145,8 @@ impl<'a> Socket<'a> {
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {
             endpoint: IpListenEndpoint::default(),
+            bind_mode: BindMode::Exact,
+            open: false,
             rx_buffer,
             tx_buffer,
             hop_limit: None,
@@ -185,6 +198,10 @@ impl<'a> Socket<'a> {
         self.endpoint
     }
 
+    pub(crate) fn bind_mode(&self) -> (bool, bool) {
+        (self.open, matches!(self.bind_mode, BindMode::WildcardPort))
+    }
+
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     ///
     /// See also the [set_hop_limit](#method.set_hop_limit) method
@@ -228,6 +245,30 @@ impl<'a> Socket<'a> {
         }
 
         self.endpoint = endpoint;
+        self.bind_mode = BindMode::Exact;
+        self.open = true;
+
+        #[cfg(feature = "async")]
+        {
+            self.rx_waker.wake();
+            self.tx_waker.wake();
+        }
+
+        Ok(())
+    }
+
+    /// Bind the socket to any destination port for the given local IP address.
+    pub fn bind_any<T: Into<Option<IpAddress>>>(&mut self, addr: T) -> Result<(), BindError> {
+        if self.is_open() {
+            return Err(BindError::InvalidState);
+        }
+
+        self.endpoint = IpListenEndpoint {
+            addr: addr.into(),
+            port: 0,
+        };
+        self.bind_mode = BindMode::WildcardPort;
+        self.open = true;
 
         #[cfg(feature = "async")]
         {
@@ -242,6 +283,8 @@ impl<'a> Socket<'a> {
     pub fn close(&mut self) {
         // Clear the bound endpoint of the socket.
         self.endpoint = IpListenEndpoint::default();
+        self.bind_mode = BindMode::Exact;
+        self.open = false;
 
         // Reset the RX and TX buffers of the socket.
         self.tx_buffer.reset();
@@ -257,7 +300,7 @@ impl<'a> Socket<'a> {
     /// Check whether the socket is open.
     #[inline]
     pub fn is_open(&self) -> bool {
-        self.endpoint.port != 0
+        self.open
     }
 
     /// Check whether the transmit buffer is full.
@@ -309,7 +352,7 @@ impl<'a> Socket<'a> {
         meta: impl Into<UdpMetadata>,
     ) -> Result<&mut [u8], SendError> {
         let meta = meta.into();
-        if self.endpoint.port == 0 {
+        if !self.open {
             return Err(SendError::Unaddressable);
         }
         if meta.endpoint.addr.is_unspecified() {
@@ -348,7 +391,7 @@ impl<'a> Socket<'a> {
         F: FnOnce(&mut [u8]) -> usize,
     {
         let meta = meta.into();
-        if self.endpoint.port == 0 {
+        if !self.open {
             return Err(SendError::Unaddressable);
         }
         if meta.endpoint.addr.is_unspecified() {
@@ -382,6 +425,26 @@ impl<'a> Socket<'a> {
     ) -> Result<(), SendError> {
         self.send(data.len(), meta)?.copy_from_slice(data);
         Ok(())
+    }
+
+    /// Enqueue a packet to be sent using an explicit local endpoint.
+    pub fn send_slice_with_local(
+        &mut self,
+        data: &[u8],
+        remote: impl Into<IpEndpoint>,
+        local: IpEndpoint,
+    ) -> Result<(), SendError> {
+        if !self.open || local.addr.is_unspecified() || local.port == 0 {
+            return Err(SendError::Unaddressable);
+        }
+
+        let meta = UdpMetadata {
+            endpoint: remote.into(),
+            local_address: Some(local.addr),
+            local_port: Some(local.port),
+            meta: PacketMeta::default(),
+        };
+        self.send_slice(data, meta)
     }
 
     /// Dequeue a packet received from a remote endpoint, and return the endpoint as well
@@ -478,7 +541,11 @@ impl<'a> Socket<'a> {
     }
 
     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
-        if self.endpoint.port != repr.dst_port {
+        let port_ok = match self.bind_mode {
+            BindMode::Exact => self.endpoint.port == repr.dst_port,
+            BindMode::WildcardPort => repr.dst_port != 0,
+        };
+        if !port_ok {
             return false;
         }
         if self.endpoint.addr.is_some()
@@ -519,6 +586,7 @@ impl<'a> Socket<'a> {
         let metadata = UdpMetadata {
             endpoint: remote_endpoint,
             local_address: Some(ip_repr.dst_addr()),
+            local_port: Some(repr.dst_port),
             meta,
         };
 
@@ -570,7 +638,7 @@ impl<'a> Socket<'a> {
             );
 
             let repr = UdpRepr {
-                src_port: endpoint.port,
+                src_port: packet_meta.local_port.unwrap_or(endpoint.port),
                 dst_port: packet_meta.endpoint.port,
             };
             let ip_repr = IpRepr::new(
